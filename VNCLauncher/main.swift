@@ -33,6 +33,100 @@ func findViewer() -> String? {
     return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
 }
 
+// MARK: - Hidden helper bundle
+//
+// A bare vncviewer binary turns itself into a regular app with its own Dock icon.
+// Running a copy of it from inside a bundle marked LSUIElement keeps it out of the
+// Dock (and ⌘-Tab), so VNC Launcher's own Dock icon can stand in for all sessions.
+
+let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("VNC Launcher", isDirectory: true)
+
+func hiddenViewer(for viewer: String) -> String? {
+    // A viewer inside a TigerVNC .app loads frameworks relative to that bundle; leave it alone.
+    guard !viewer.contains(".app/") else { return nil }
+    let fm = FileManager.default
+    let src = URL(fileURLWithPath: viewer).resolvingSymlinksInPath()
+    let app = supportDir.appendingPathComponent("VNC Session.app")
+    let exe = app.appendingPathComponent("Contents/MacOS/vncviewer")
+    let stamp = supportDir.appendingPathComponent("viewer-source.txt")
+    let attrs = try? fm.attributesOfItem(atPath: src.path)
+    let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    let want = "\(src.path)|\(attrs?[.size] ?? 0)|\(mtime)"
+
+    // Re-copy only when the source binary changed (e.g. after a Homebrew upgrade).
+    if fm.isExecutableFile(atPath: exe.path),
+       (try? String(contentsOf: stamp, encoding: .utf8)) == want { return exe.path }
+    do {
+        try? fm.removeItem(at: app)
+        try fm.createDirectory(at: exe.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.copyItem(at: src, to: exe)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "local.vnclauncher.session",
+            "CFBundleName": "VNC Session",
+            "CFBundleExecutable": "vncviewer",
+            "CFBundlePackageType": "APPL",
+            "LSUIElement": true,
+            "NSHighResolutionCapable": true,
+        ]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+        let cs = Process()
+        cs.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        cs.arguments = ["--force", "--sign", "-", app.path]
+        cs.standardOutput = FileHandle.nullDevice
+        cs.standardError = FileHandle.nullDevice
+        try cs.run()
+        cs.waitUntilExit()
+        guard cs.terminationStatus == 0 else { return nil }
+        try want.write(to: stamp, atomically: true, encoding: .utf8)
+        return exe.path
+    } catch {
+        return nil
+    }
+}
+
+// MARK: - Icon
+
+func makeAppIcon(size: CGFloat = 512) -> NSImage {
+    NSImage(size: NSSize(width: size, height: size), flipped: false) { r in
+        let box = r.insetBy(dx: size * 0.1, dy: size * 0.1)
+        let shape = NSBezierPath(roundedRect: box, xRadius: size * 0.18, yRadius: size * 0.18)
+        NSGradient(starting: NSColor(srgbRed: 0.25, green: 0.52, blue: 0.92, alpha: 1),
+                   ending: NSColor(srgbRed: 0.10, green: 0.27, blue: 0.62, alpha: 1))?
+            .draw(in: shape, angle: -90)
+        let config = NSImage.SymbolConfiguration(pointSize: size * 0.36, weight: .medium)
+            .applying(.init(paletteColors: [.white]))
+        if let sym = NSImage(systemSymbolName: "display.2", accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) {
+            let s = sym.size
+            sym.draw(in: NSRect(x: r.midX - s.width / 2, y: r.midY - s.height / 2,
+                                width: s.width, height: s.height))
+        }
+        return true
+    }
+}
+
+/// Writes an .iconset folder (used by build.sh to make the bundle's .icns).
+func exportIconset(to dir: String) {
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    for base in [16, 32, 128, 256, 512] {
+        for scale in [1, 2] {
+            let px = CGFloat(base * scale)
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(px), pixelsHigh: Int(px),
+                                       bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                       colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            makeAppIcon(size: px).draw(in: NSRect(x: 0, y: 0, width: px, height: px))
+            NSGraphicsContext.restoreGraphicsState()
+            let name = scale == 1 ? "icon_\(base)x\(base).png" : "icon_\(base)x\(base)@2x.png"
+            try? rep.representation(using: .png, properties: [:])?
+                .write(to: URL(fileURLWithPath: dir).appendingPathComponent(name))
+        }
+    }
+}
+
 // MARK: - Keychain
 
 enum Keychain {
@@ -215,15 +309,211 @@ func showError(_ text: String, info: String = "") {
     a.runModal()
 }
 
+// MARK: - Sessions
+
+final class Session {
+    let name: String
+    let server: String
+    let process: Process
+    let started = Date()
+    var stoppedByUser = false
+    init(name: String, server: String, process: Process) {
+        self.name = name; self.server = server; self.process = process
+    }
+    var app: NSRunningApplication? { NSRunningApplication(processIdentifier: process.processIdentifier) }
+
+    func bringToFront() {
+        guard let app else { return }
+        if #available(macOS 14, *) {
+            NSApp.yieldActivation(to: app)
+            app.activate(from: .current, options: [.activateAllWindows])
+        } else {
+            app.activate(options: [.activateAllWindows])
+        }
+        app.unhide()
+    }
+}
+
+let combineKey = "CombineSessionsInDock"
+var combineInDock: Bool {
+    get { UserDefaults.standard.object(forKey: combineKey) as? Bool ?? true }
+    set { UserDefaults.standard.set(newValue, forKey: combineKey) }
+}
+
+// MARK: - Overview window
+
+final class OverviewController: NSObject, NSWindowDelegate {
+    weak var delegate: AppDelegate?
+    var window: NSWindow?
+    let stack = NSStackView()
+    var timer: Timer?
+
+    func show() {
+        if window == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 360),
+                             styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                             backing: .buffered, defer: false)
+            w.title = "VNC Sessions"
+            w.isReleasedWhenClosed = false
+            w.delegate = self
+            w.minSize = NSSize(width: 380, height: 200)
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 6
+            stack.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
+            let clip = FlippedView()
+            clip.translatesAutoresizingMaskIntoConstraints = false
+            clip.addSubview(stack)
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                stack.topAnchor.constraint(equalTo: clip.topAnchor),
+                stack.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+                stack.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
+                stack.bottomAnchor.constraint(equalTo: clip.bottomAnchor),
+            ])
+            let scroll = NSScrollView()
+            scroll.hasVerticalScroller = true
+            scroll.drawsBackground = false
+            scroll.documentView = clip
+            NSLayoutConstraint.activate([
+                clip.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+                clip.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+                clip.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            ])
+            w.contentView = scroll
+            w.center()
+            w.setFrameAutosaveName("VNCSessionsOverview")
+            window = w
+        }
+        refresh()
+        // Keep the “connected for” times current while the window is open.
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refresh() }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ n: Notification) { timer?.invalidate(); timer = nil }
+
+    func refresh() {
+        guard let window, let delegate else { return }
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let sessions = delegate.openSessions
+
+        stack.addArrangedSubview(header("Open Sessions"))
+        if sessions.isEmpty {
+            stack.addArrangedSubview(note("No open sessions."))
+        }
+        for s in sessions {
+            stack.addArrangedSubview(row(
+                symbol: "circle.fill", tint: .systemGreen, title: s.name,
+                detail: "\(s.server) · \(age(s.started))",
+                buttons: [("Show", #selector(AppDelegate.showSession(_:))),
+                          ("Disconnect", #selector(AppDelegate.disconnectSession(_:)))],
+                key: s.name))
+        }
+
+        let open = Set(sessions.map(\.name))
+        let rest = Bookmark.all().filter { !open.contains($0.name) }
+        stack.addArrangedSubview(spacer(10))
+        stack.addArrangedSubview(header("Connections"))
+        if rest.isEmpty {
+            stack.addArrangedSubview(note(open.isEmpty ? "No saved connections yet." : "All saved connections are open."))
+        }
+        for b in rest {
+            stack.addArrangedSubview(row(
+                symbol: "circle", tint: .tertiaryLabelColor, title: b.name,
+                detail: b.via.isEmpty ? b.server : "\(b.server) via \(b.via)",
+                buttons: [("Connect", #selector(AppDelegate.connect(_:)))], key: b.name))
+        }
+        stack.addArrangedSubview(spacer(10))
+        let bar = NSStackView(views: [
+            button("New Connection…", #selector(AppDelegate.newBookmark), nil),
+            button("Quick Connect…", #selector(AppDelegate.quickConnect), nil),
+        ])
+        stack.addArrangedSubview(bar)
+        // Stretch rows to the full width (constraints need the rows to be in the stack first).
+        for v in stack.arrangedSubviews where v is NSStackView {
+            v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32).isActive = true
+        }
+        window.title = sessions.isEmpty ? "VNC Sessions" : "VNC Sessions (\(sessions.count) open)"
+    }
+
+    func age(_ d: Date) -> String {
+        let m = Int(Date().timeIntervalSince(d) / 60)
+        return m < 1 ? "just connected" : m < 60 ? "\(m) min" : "\(m / 60) h \(m % 60) min"
+    }
+
+    func header(_ s: String) -> NSView {
+        let l = NSTextField(labelWithString: s.uppercased())
+        l.font = .systemFont(ofSize: 11, weight: .semibold)
+        l.textColor = .secondaryLabelColor
+        return l
+    }
+
+    func note(_ s: String) -> NSView {
+        let l = NSTextField(labelWithString: s)
+        l.textColor = .tertiaryLabelColor
+        return l
+    }
+
+    func spacer(_ h: CGFloat) -> NSView {
+        let v = NSView(); v.heightAnchor.constraint(equalToConstant: h).isActive = true; return v
+    }
+
+    func button(_ title: String, _ sel: Selector, _ key: String?) -> NSButton {
+        let b = NSButton(title: title, target: delegate, action: sel)
+        b.bezelStyle = .rounded
+        b.controlSize = .small
+        if let key { b.identifier = NSUserInterfaceItemIdentifier(key) }
+        return b
+    }
+
+    func row(symbol: String, tint: NSColor, title: String, detail: String,
+             buttons: [(String, Selector)], key: String) -> NSView {
+        let dot = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil)!)
+        dot.symbolConfiguration = .init(pointSize: 8, weight: .regular)
+        dot.contentTintColor = tint
+        let name = NSTextField(labelWithString: title)
+        name.font = .systemFont(ofSize: 13, weight: .medium)
+        let sub = NSTextField(labelWithString: detail)
+        sub.font = .systemFont(ofSize: 11)
+        sub.textColor = .secondaryLabelColor
+        sub.lineBreakMode = .byTruncatingMiddle
+        let text = NSStackView(views: [name, sub])
+        text.orientation = .vertical
+        text.alignment = .leading
+        text.spacing = 1
+        text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let views: [NSView] = [dot, text, NSView()] + buttons.map { button($0.0, $0.1, key) }
+        let row = NSStackView(views: views)
+        row.spacing = 8
+        return row
+    }
+}
+
+final class FlippedView: NSView { override var isFlipped: Bool { true } }
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
-    var running: [String: Process] = [:]
-    var output: [String: Pipe] = [:]
+    var sessions: [String: Session] = [:]
+    let overview = OverviewController()
+
+    override init() {
+        super.init()
+        overview.delegate = self
+    }
+
+    var openSessions: [Session] {
+        sessions.values.filter { $0.process.isRunning }.sorted { $0.started < $1.started }
+    }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         try? FileManager.default.createDirectory(at: bookmarksDir, withIntermediateDirectories: true)
+        NSApp.mainMenu = makeMainMenu()
+        NSApp.applicationIconImage = makeAppIcon()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let img = NSImage(systemSymbolName: "display.2", accessibilityDescription: "VNC Launcher")
         img?.isTemplate = true
@@ -231,6 +521,108 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
+        applyDockMode()
+    }
+
+    func applyDockMode() {
+        NSApp.setActivationPolicy(combineInDock ? .regular : .accessory)
+        sessionsChanged()
+    }
+
+    /// Called whenever a session starts or ends.
+    func sessionsChanged() {
+        let n = openSessions.count
+        NSApp.dockTile.badgeLabel = combineInDock && n > 0 ? "\(n)" : nil
+        if overview.window?.isVisible == true { overview.refresh() }
+    }
+
+    // Clicking the Dock icon opens the overview.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        overview.show()
+        return false
+    }
+
+    // Right-clicking the Dock icon: open sessions first, then saved connections.
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        let open = openSessions
+        if !open.isEmpty {
+            menu.addItem(disabled("Open Sessions"))
+            for s in open {
+                let item = NSMenuItem(title: s.name, action: #selector(showSession(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = s.name
+                item.state = .on
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+        }
+        let names = Set(open.map(\.name))
+        let rest = Bookmark.all().filter { !names.contains($0.name) }
+        if !rest.isEmpty {
+            menu.addItem(disabled("Connect"))
+            for b in rest {
+                let item = NSMenuItem(title: b.name, action: #selector(connect(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = b.name
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+        }
+        add(menu, "Show Overview", #selector(showOverview), "")
+        add(menu, "New Connection…", #selector(newBookmark), "")
+        return menu
+    }
+
+    func disabled(_ title: String) -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        i.isEnabled = false
+        return i
+    }
+
+    func makeMainMenu() -> NSMenu {
+        let main = NSMenu()
+        func top(_ title: String, _ items: [NSMenuItem]) {
+            let m = NSMenu(title: title)
+            items.forEach(m.addItem)
+            let holder = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            holder.submenu = m
+            main.addItem(holder)
+        }
+        func item(_ t: String, _ a: Selector?, _ k: String, _ mods: NSEvent.ModifierFlags = .command,
+                  target: AnyObject? = nil) -> NSMenuItem {
+            let i = NSMenuItem(title: t, action: a, keyEquivalent: k)
+            i.keyEquivalentModifierMask = mods
+            i.target = target
+            return i
+        }
+        top("VNC Launcher", [
+            item("About VNC Launcher", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), ""),
+            .separator(),
+            item("Hide VNC Launcher", #selector(NSApplication.hide(_:)), "h"),
+            .separator(),
+            item("Quit VNC Launcher", #selector(NSApplication.terminate(_:)), "q"),
+        ])
+        top("File", [
+            item("Show Overview", #selector(showOverview), "0", target: self),
+            item("New Connection…", #selector(newBookmark), "n", target: self),
+            item("Quick Connect…", #selector(quickConnect), "k", target: self),
+            .separator(),
+            item("Close Window", #selector(NSWindow.performClose(_:)), "w"),
+        ])
+        top("Edit", [
+            item("Undo", Selector(("undo:")), "z"),
+            item("Redo", Selector(("redo:")), "z", [.command, .shift]),
+            .separator(),
+            item("Cut", #selector(NSText.cut(_:)), "x"),
+            item("Copy", #selector(NSText.copy(_:)), "c"),
+            item("Paste", #selector(NSText.paste(_:)), "v"),
+            item("Select All", #selector(NSText.selectAll(_:)), "a"),
+        ])
+        top("Window", [
+            item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
+        ])
+        return main
     }
 
     // Rebuild the menu every time it opens so it reflects files on disk.
@@ -239,9 +631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let bookmarks = Bookmark.all()
 
         if bookmarks.isEmpty {
-            let empty = NSMenuItem(title: "No connections yet", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            menu.addItem(empty)
+            menu.addItem(disabled("No connections yet"))
         }
         for (i, b) in bookmarks.enumerated() {
             let item = NSMenuItem(title: b.name, action: #selector(connect(_:)),
@@ -249,7 +639,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.target = self
             item.representedObject = b.name
             item.toolTip = b.via.isEmpty ? b.server : "\(b.server) via \(b.via)"
-            item.state = running[b.name]?.isRunning == true ? .on : .off
+            item.state = sessions[b.name]?.process.isRunning == true ? .on : .off
             menu.addItem(item)
 
             // Hold ⌥ to turn each entry into “Edit…”
@@ -261,8 +651,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             alt.isAlternate = true
             menu.addItem(alt)
         }
+        // Open quick-connect sessions aren't bookmarks; list them so they can be found.
+        for s in openSessions where s.name.hasPrefix("quick:") {
+            let item = NSMenuItem(title: s.server, action: #selector(showSession(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = s.name
+            item.state = .on
+            menu.addItem(item)
+        }
 
         menu.addItem(.separator())
+        add(menu, "Show Overview", #selector(showOverview), "0")
         add(menu, "New Connection…", #selector(newBookmark), "n")
         add(menu, "Quick Connect…", #selector(quickConnect), "k")
 
@@ -290,6 +689,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
         add(menu, "Open Bookmarks Folder", #selector(openFolder), "")
+        let combine = add(menu, "Combine Sessions in Dock", #selector(toggleCombine), "")
+        combine.state = combineInDock ? .on : .off
+        combine.toolTip = "One VNC Launcher icon in the Dock instead of one icon per session. Applies to new sessions."
         let login = add(menu, "Launch at Login", #selector(toggleLogin), "")
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(.separator())
@@ -304,22 +706,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
-    func bookmark(_ sender: NSMenuItem) -> Bookmark? {
-        guard let name = sender.representedObject as? String else { return nil }
+    /// Menu items carry the name in representedObject, overview buttons in their identifier.
+    func key(_ sender: Any?) -> String? {
+        if let m = sender as? NSMenuItem { return m.representedObject as? String }
+        if let v = sender as? NSView { return v.identifier?.rawValue }
+        return nil
+    }
+
+    func bookmark(_ sender: Any?) -> Bookmark? {
+        guard let name = key(sender) else { return nil }
         return Bookmark.load(bookmarksDir.appendingPathComponent("\(name).tigervnc"))
+    }
+
+    @objc func showOverview() { overview.show() }
+
+    @objc func toggleCombine() {
+        combineInDock.toggle()
+        applyDockMode()
+    }
+
+    @objc func showSession(_ sender: Any?) {
+        guard let k = key(sender), let s = sessions[k], s.process.isRunning else { return }
+        s.bringToFront()
+    }
+
+    @objc func disconnectSession(_ sender: Any?) {
+        guard let k = key(sender), let s = sessions[k], s.process.isRunning else { return }
+        s.stoppedByUser = true
+        s.process.terminate()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let open = openSessions
+        guard !open.isEmpty else { return .terminateNow }
+        let a = NSAlert()
+        a.messageText = "Quit VNC Launcher with \(open.count) open session\(open.count == 1 ? "" : "s")?"
+        a.informativeText = combineInDock
+            ? "Sessions you keep open won’t have a Dock icon until you start VNC Launcher again—and even then it won’t list them."
+            : "Open sessions keep running on their own."
+        a.addButton(withTitle: "Disconnect All & Quit")
+        a.addButton(withTitle: "Keep Sessions & Quit")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        switch a.runModal() {
+        case .alertFirstButtonReturn:
+            open.forEach { $0.stoppedByUser = true; $0.process.terminate() }
+            return .terminateNow
+        case .alertSecondButtonReturn:
+            return .terminateNow
+        default:
+            return .terminateCancel
+        }
     }
 
     // MARK: Connecting
 
-    @objc func connect(_ sender: NSMenuItem) {
+    @objc func connect(_ sender: Any?) {
         guard let b = bookmark(sender) else { return }
         // Already open? Bring that viewer window to the front instead of opening another.
-        if let p = running[b.name], p.isRunning,
-           let app = NSRunningApplication(processIdentifier: p.processIdentifier) {
-            app.activate()
+        if let s = sessions[b.name], s.process.isRunning {
+            s.bringToFront()
             return
         }
-        launch(name: b.name, args: (b.via.isEmpty ? [] : ["-via", b.via]) + [b.fileURL.path],
+        launch(name: b.name, server: b.server,
+               args: (b.via.isEmpty ? [] : ["-via", b.via]) + [b.fileURL.path],
                user: b.user, password: Keychain.get(b.name))
     }
 
@@ -337,17 +787,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard a.runModal() == .alertFirstButtonReturn else { return }
         let host = field.stringValue.trimmingCharacters(in: .whitespaces)
         guard !host.isEmpty else { return }
-        launch(name: "quick:\(host)", args: [host], user: "", password: nil)
+        if let s = sessions["quick:\(host)"], s.process.isRunning { s.bringToFront(); return }
+        launch(name: "quick:\(host)", server: host, args: [host], user: "", password: nil)
     }
 
-    func launch(name: String, args: [String], user: String, password: String?) {
+    func launch(name: String, server: String, args: [String], user: String, password: String?) {
         guard let viewer = findViewer() else {
             showError("Couldn’t find vncviewer.",
                       info: "Install it with “brew install tiger-vnc” or put TigerVNC Viewer in /Applications.")
             return
         }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: viewer)
+        // With “Combine Sessions in Dock”, run the hidden copy so the session gets no Dock icon.
+        let exe = combineInDock ? (hiddenViewer(for: viewer) ?? viewer) : viewer
+        p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
         env.removeValue(forKey: "VNC_PASSWORD")
@@ -368,16 +821,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let d = h.availableData
             lock.lock(); log.append(d); if log.count > 16_000 { log = log.suffix(8_000) }; lock.unlock()
         }
-        let started = Date()
+        let session = Session(name: name, server: server, process: p)
         p.terminationHandler = { [weak self] proc in
             pipe.fileHandleForReading.readabilityHandler = nil
             lock.lock(); let text = String(decoding: log, as: UTF8.self); lock.unlock()
             DispatchQueue.main.async {
-                if self?.running[name] === proc { self?.running[name] = nil }
+                if self?.sessions[name] === session { self?.sessions[name] = nil }
+                self?.sessionsChanged()
                 // vncviewer shows its own error dialog for most failures; only report
                 // crashes / early exits where the user may not have seen anything.
+                guard !session.stoppedByUser else { return }
                 if proc.terminationReason == .uncaughtSignal
-                    || (proc.terminationStatus != 0 && Date().timeIntervalSince(started) < 3) {
+                    || (proc.terminationStatus != 0 && Date().timeIntervalSince(session.started) < 3) {
                     let tail = text.split(separator: "\n").suffix(8).joined(separator: "\n")
                     showError("vncviewer exited (\(proc.terminationStatus)) for “\(name)”.", info: tail)
                 }
@@ -385,7 +840,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         do {
             try p.run()
-            running[name] = p
+            sessions[name] = session
+            sessionsChanged()
         } catch {
             showError("Couldn’t start vncviewer.", info: error.localizedDescription)
         }
@@ -402,7 +858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         persist(b, password: pw, oldName: nil)
     }
 
-    @objc func edit(_ sender: NSMenuItem) {
+    @objc func edit(_ sender: Any?) {
         guard let old = bookmark(sender) else { return }
         guard let (b, pw) = BookmarkForm().run(title: "Edit “\(old.name)”", bookmark: old,
                                                hasPassword: Keychain.get(old.name) != nil)
@@ -425,7 +881,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc func duplicate(_ sender: NSMenuItem) {
+    @objc func duplicate(_ sender: Any?) {
         guard var b = bookmark(sender) else { return }
         let original = b.name
         var n = 2
@@ -434,12 +890,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         persist(b, password: Keychain.get(original), oldName: nil)
     }
 
-    @objc func reveal(_ sender: NSMenuItem) {
+    @objc func reveal(_ sender: Any?) {
         guard let b = bookmark(sender) else { return }
         NSWorkspace.shared.activateFileViewerSelecting([b.fileURL])
     }
 
-    @objc func remove(_ sender: NSMenuItem) {
+    @objc func remove(_ sender: Any?) {
         guard let b = bookmark(sender) else { return }
         let a = NSAlert()
         a.messageText = "Delete “\(b.name)”?"
@@ -465,10 +921,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-#if !TESTING
+let args = CommandLine.arguments
+if args.count == 3 && args[1] == "--export-iconset" {
+    exportIconset(to: args[2])
+    exit(0)
+}
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.accessory)
+app.setActivationPolicy(.accessory) // switched to .regular in applyDockMode() if combining sessions
 app.run()
-#endif
