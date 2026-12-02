@@ -230,9 +230,16 @@ final class BookmarkForm {
     let user = NSTextField()
     let password = NSSecureTextField()
     let other = NSTextView()
+    let forget = NSButton(checkboxWithTitle: "Forget saved password", target: nil, action: nil)
 
-    /// Returns (bookmark, password-or-nil-if-unchanged) or nil if cancelled.
-    func run(title: String, bookmark: Bookmark?, hasPassword: Bool) -> (Bookmark, String?)? {
+    enum Result {
+        /// password: nil = keep as is, "" = remove, otherwise the new password
+        case save(Bookmark, password: String?)
+        case delete
+        case cancel
+    }
+
+    func run(title: String, bookmark: Bookmark?, hasPassword: Bool) -> Result {
         let b = bookmark ?? Bookmark(name: "")
         name.stringValue = b.name
         server.stringValue = b.server
@@ -276,12 +283,15 @@ final class BookmarkForm {
             [label("SSH via:"), via],
             [label("Username:"), user],
             [label("Password:"), password],
+            [NSGridCell.emptyContentView, forget],
             [label("Other settings:"), scroll],
             [NSGridCell.emptyContentView, hint],
         ])
         grid.rowSpacing = 8
         grid.column(at: 0).xPlacement = .trailing
-        grid.row(at: 5).yPlacement = .top
+        grid.row(at: 6).yPlacement = .top
+        forget.state = .off
+        grid.row(at: 5).isHidden = !hasPassword
         grid.frame.size = grid.fittingSize
 
         let alert = NSAlert()
@@ -289,11 +299,19 @@ final class BookmarkForm {
         alert.accessoryView = grid
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
+        if bookmark != nil {
+            let del = alert.addButton(withTitle: "Delete…")
+            del.hasDestructiveAction = true
+        }
         alert.window.initialFirstResponder = bookmark == nil ? name : server
         NSApp.activate(ignoringOtherApps: true)
 
         while true {
-            guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: break
+            case .alertThirdButtonReturn: return .delete
+            default: return .cancel
+            }
             let n = name.stringValue.trimmingCharacters(in: .whitespaces)
             let s = server.stringValue.trimmingCharacters(in: .whitespaces)
             if n.isEmpty || s.isEmpty || n.contains("/") || n.hasPrefix(".") {
@@ -307,7 +325,7 @@ final class BookmarkForm {
             out.user = user.stringValue.trimmingCharacters(in: .whitespaces)
             out.otherSettings = other.string
             let pw = password.stringValue
-            return (out, pw.isEmpty ? nil : pw)
+            return .save(out, password: !pw.isEmpty ? pw : forget.state == .on ? "" : nil)
         }
     }
 }
@@ -324,7 +342,7 @@ func showError(_ text: String, info: String = "") {
 // MARK: - Sessions
 
 final class Session {
-    let name: String
+    var name: String
     let server: String
     let process: Process
     let started = Date()
@@ -430,8 +448,9 @@ final class OverviewController: NSObject, NSWindowDelegate {
             stack.addArrangedSubview(row(
                 symbol: "circle.fill", tint: .systemGreen, title: s.name,
                 detail: "\(s.server) · \(age(s.started))",
-                buttons: [("Show", #selector(AppDelegate.showSession(_:))),
-                          ("Disconnect", #selector(AppDelegate.disconnectSession(_:)))],
+                buttons: [("Show", #selector(AppDelegate.showSession(_:)))]
+                    + (s.name.hasPrefix("quick:") ? [] : [("Edit…", #selector(AppDelegate.edit(_:)))])
+                    + [("Disconnect", #selector(AppDelegate.disconnectSession(_:)))],
                 key: s.name))
         }
 
@@ -446,7 +465,8 @@ final class OverviewController: NSObject, NSWindowDelegate {
             stack.addArrangedSubview(row(
                 symbol: "circle", tint: .tertiaryLabelColor, title: b.name,
                 detail: b.via.isEmpty ? b.server : "\(b.server) via \(b.via)",
-                buttons: [("Connect", #selector(AppDelegate.connect(_:)))], key: b.name))
+                buttons: [("Connect", #selector(AppDelegate.connect(_:))),
+                          ("Edit…", #selector(AppDelegate.edit(_:)))], key: b.name))
         }
         stack.addArrangedSubview(spacer(10))
         let bar = NSStackView(views: [
@@ -600,8 +620,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             menu.addItem(.separator())
         }
-        add(menu, "Show Overview", #selector(showOverview), "")
+        let all = Bookmark.all()
+        if !all.isEmpty {
+            let editItem = NSMenuItem(title: "Edit Connection", action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            for b in all {
+                let i = NSMenuItem(title: b.name, action: #selector(edit(_:)), keyEquivalent: "")
+                i.target = self
+                i.representedObject = b.name
+                sub.addItem(i)
+            }
+            editItem.submenu = sub
+            menu.addItem(editItem)
+        }
         add(menu, "New Connection…", #selector(newBookmark), "")
+        add(menu, "Show Overview", #selector(showOverview), "")
         return menu
     }
 
@@ -881,8 +914,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Managing bookmarks
 
     @objc func newBookmark() {
-        guard let (b, pw) = BookmarkForm().run(title: "New Connection", bookmark: nil, hasPassword: false)
-        else { return }
+        guard case let .save(b, pw) = BookmarkForm().run(title: "New Connection", bookmark: nil,
+                                                          hasPassword: false) else { return }
         if FileManager.default.fileExists(atPath: b.fileURL.path) {
             showError("A connection named “\(b.name)” already exists."); return
         }
@@ -891,13 +924,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func edit(_ sender: Any?) {
         guard let old = bookmark(sender) else { return }
-        guard let (b, pw) = BookmarkForm().run(title: "Edit “\(old.name)”", bookmark: old,
-                                               hasPassword: Keychain.get(old.name) != nil)
-        else { return }
-        if b.name != old.name && FileManager.default.fileExists(atPath: b.fileURL.path) {
-            showError("A connection named “\(b.name)” already exists."); return
+        let form = BookmarkForm()
+        var title = "Edit “\(old.name)”"
+        if sessions[old.name]?.process.isRunning == true {
+            title += " (changes apply the next time you connect)"
         }
-        persist(b, password: pw, oldName: old.name)
+        switch form.run(title: title, bookmark: old, hasPassword: Keychain.get(old.name) != nil) {
+        case .cancel:
+            return
+        case .delete:
+            confirmDelete(old)
+        case let .save(b, pw):
+            if b.name != old.name && FileManager.default.fileExists(atPath: b.fileURL.path) {
+                showError("A connection named “\(b.name)” already exists."); return
+            }
+            persist(b, password: pw, oldName: old.name)
+        }
     }
 
     func persist(_ b: Bookmark, password: String?, oldName: String?) {
@@ -907,9 +949,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             try? FileManager.default.removeItem(at: bookmarksDir.appendingPathComponent("\(oldName).tigervnc"))
             Keychain.delete(oldName)
             if let kept { Keychain.set(b.name, kept) }
+            // Keep tracking an open session under its new name.
+            if let s = sessions.removeValue(forKey: oldName) {
+                s.name = b.name
+                sessions[b.name] = s
+            }
         } else if let password {
             Keychain.set(b.name, password)
         }
+        sessionsChanged()
     }
 
     @objc func duplicate(_ sender: Any?) {
@@ -928,6 +976,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func remove(_ sender: Any?) {
         guard let b = bookmark(sender) else { return }
+        confirmDelete(b)
+    }
+
+    func confirmDelete(_ b: Bookmark) {
         let a = NSAlert()
         a.messageText = "Delete “\(b.name)”?"
         a.informativeText = "The bookmark file goes to the Trash and its saved password is removed from the Keychain."
@@ -938,6 +990,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard a.runModal() == .alertFirstButtonReturn else { return }
         try? FileManager.default.trashItem(at: b.fileURL, resultingItemURL: nil)
         Keychain.delete(b.name)
+        sessionsChanged()
     }
 
     @objc func openFolder() { NSWorkspace.shared.open(bookmarksDir) }
