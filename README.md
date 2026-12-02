@@ -50,3 +50,7 @@ Releases are built on your own Mac and uploaded with the GitHub CLI (`brew insta
 ```
 
 The script refuses to run unless `main` is clean and in sync with GitHub and the tag is new. The release notes include the install and Gatekeeper steps above plus GitHub's generated list of changes.
+
+## License
+
+MIT, see [LICENSE](LICENSE). TigerVNC itself is licensed separately (GPL 2.0) and is not included; VNC Launcher runs the `vncviewer` you install.
