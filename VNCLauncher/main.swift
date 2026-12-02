@@ -334,6 +334,7 @@ final class BookmarkForm {
         grid.frame.size = grid.fittingSize
 
         let alert = NSAlert()
+        alert.icon = NSApp.applicationIconImage
         alert.messageText = title
         alert.accessoryView = grid
         alert.addButton(withTitle: "Save")

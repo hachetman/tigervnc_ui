@@ -2,6 +2,18 @@
 
 A small macOS menu-bar app that adds saved connections and Keychain-stored passwords to TigerVNC's `vncviewer`.
 
+<p align="center">
+  <img src="docs/screenshots/overview.png" width="592" alt="Sessions overview: open sessions with Show, Edit and Disconnect, and saved connections with Connect and Edit">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/dock-menu.png" width="400" alt="Dock icon with a badge for two open sessions and its right-click menu">
+  &nbsp;
+  <img src="docs/screenshots/edit-connection.png" width="400" alt="Edit connection dialog with server, SSH gateway, Keychain password and extra TigerVNC settings">
+</p>
+
+<sub>Screenshots use made-up connections. The Dock menu image is a mock-up.</sub>
+
 - Connections are plain TigerVNC config files in `~/.config/tigervnc/bookmarks/`.
 - Passwords are stored in the macOS Keychain (service "VNC Launcher") and passed to the viewer through `VNC_PASSWORD` / `VNC_USERNAME`.
 - Optional SSH gateway per connection (`vncviewer -via`).
