@@ -17,20 +17,59 @@ let configHeader = "TigerVNC Configuration file Version 1.0"
 let viaPrefix = "# Launcher-Via="
 let userPrefix = "# Launcher-User="
 
-func findViewer() -> String? {
-    if let custom = ProcessInfo.processInfo.environment["VNC_LAUNCHER_VIEWER"] { return custom }
+// MARK: - Viewer location
+
+let viewerPathKey = "ViewerPath"
+
+/// The viewer picked in the Viewer menu, or nil for automatic.
+var customViewer: String? {
+    get { UserDefaults.standard.string(forKey: viewerPathKey) }
+    set { UserDefaults.standard.set(newValue, forKey: viewerPathKey) }
+}
+
+/// Every vncviewer found in the usual places, in order of preference.
+func viewerCandidates() -> [String] {
     var candidates = ["/opt/homebrew/bin/vncviewer", "/usr/local/bin/vncviewer"]
     for dir in ["/Applications", NSHomeDirectory() + "/Applications"] {
         if let apps = try? FileManager.default.contentsOfDirectory(atPath: dir) {
-            for app in apps where app.lowercased().hasPrefix("tigervnc") && app.hasSuffix(".app") {
-                let macos = "\(dir)/\(app)/Contents/MacOS"
-                if let bins = try? FileManager.default.contentsOfDirectory(atPath: macos) {
-                    candidates += bins.map { "\(macos)/\($0)" }
-                }
+            for app in apps.sorted() where app.lowercased().hasPrefix("tigervnc") && app.hasSuffix(".app") {
+                if let exe = Bundle(path: "\(dir)/\(app)")?.executablePath { candidates.append(exe) }
             }
         }
     }
-    return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    return candidates.filter { FileManager.default.isExecutableFile(atPath: $0) }
+}
+
+func findViewer() -> String? {
+    if let env = ProcessInfo.processInfo.environment["VNC_LAUNCHER_VIEWER"] { return env }
+    if let custom = customViewer, FileManager.default.isExecutableFile(atPath: custom) { return custom }
+    return viewerCandidates().first
+}
+
+/// A viewer inside an .app can't run from the hidden helper, so its sessions get their own Dock icons.
+func canCombine(_ viewer: String) -> Bool { !viewer.contains(".app/") }
+
+/// Runs `viewer -h` and returns its version line (e.g. "TigerVNC v1.16.2"), or nil if it isn't TigerVNC.
+func viewerVersion(_ viewer: String) -> String? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: viewer)
+    p.arguments = ["-h"]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    guard (try? p.run()) != nil else { return nil }
+    // Don't hang on something that isn't vncviewer.
+    let deadline = Date().addingTimeInterval(3)
+    while p.isRunning && Date() < deadline { usleep(20_000) }
+    if p.isRunning { p.terminate(); return nil }
+    let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    return text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        .first { $0.hasPrefix("TigerVNC") && $0.contains(" v") }
+}
+
+func abbreviate(_ path: String) -> String {
+    let home = NSHomeDirectory()
+    return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
 }
 
 // MARK: - Hidden helper bundle
@@ -54,7 +93,7 @@ func sessionID(_ name: String) -> String {
 /// exactly that session's window to the front — even when VNC Launcher isn't the active app.
 func hiddenViewer(for viewer: String, session: String) -> String? {
     // A viewer inside a TigerVNC .app loads frameworks relative to that bundle; leave it alone.
-    guard !viewer.contains(".app/") else { return nil }
+    guard canCombine(viewer) else { return nil }
     let fm = FileManager.default
     let src = URL(fileURLWithPath: viewer).resolvingSymlinksInPath()
     let id = sessionID(session)
@@ -634,6 +673,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(editItem)
         }
         add(menu, "New Connection…", #selector(newBookmark), "")
+        menu.addItem(.separator())
+        menu.addItem(viewerMenuItem())
         add(menu, "Show Overview", #selector(showOverview), "")
         return menu
     }
@@ -753,6 +794,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(.separator())
         add(menu, "Open Bookmarks Folder", #selector(openFolder), "")
+        menu.addItem(viewerMenuItem())
         let combine = add(menu, "Combine Sessions in Dock", #selector(toggleCombine), "")
         combine.state = combineInDock ? .on : .off
         combine.toolTip = "One VNC Launcher icon in the Dock instead of one icon per session. Applies to new sessions."
@@ -783,6 +825,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func showOverview() { overview.show() }
+
+    // MARK: Viewer selection
+
+    func viewerMenuItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Viewer", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        let current = findViewer()
+        let usingEnv = ProcessInfo.processInfo.environment["VNC_LAUNCHER_VIEWER"] != nil
+        let missing = customViewer.map { !FileManager.default.isExecutableFile(atPath: $0) } ?? false
+
+        sub.addItem(disabled("Using: " + (current.map(abbreviate) ?? "none found")))
+        if usingEnv { sub.addItem(disabled("(set by VNC_LAUNCHER_VIEWER)")) }
+        if missing, let c = customViewer { sub.addItem(disabled("Chosen viewer is missing: \(abbreviate(c))")) }
+        if let current, combineInDock, !canCombine(current) {
+            sub.addItem(disabled("⚠︎ Sessions from this viewer get their own Dock icons"))
+        }
+        sub.addItem(.separator())
+
+        let auto = NSMenuItem(title: "Automatic", action: #selector(chooseAutomaticViewer), keyEquivalent: "")
+        auto.target = self
+        auto.state = customViewer == nil ? .on : .off
+        auto.toolTip = "Homebrew first, then a TigerVNC app in Applications"
+        sub.addItem(auto)
+
+        var shown = viewerCandidates()
+        if let c = customViewer, !shown.contains(c) { shown.append(c) }
+        for path in shown {
+            let i = NSMenuItem(title: abbreviate(path), action: #selector(chooseListedViewer(_:)), keyEquivalent: "")
+            i.target = self
+            i.representedObject = path
+            i.state = customViewer == path ? .on : .off
+            if !canCombine(path) { i.toolTip = "Sessions from this viewer get their own Dock icons." }
+            sub.addItem(i)
+        }
+        sub.addItem(.separator())
+        add(sub, "Choose…", #selector(chooseViewerFile), "")
+        if let current {
+            let reveal = add(sub, "Show in Finder", #selector(revealViewer), "")
+            reveal.representedObject = current
+        }
+        item.submenu = sub
+        return item
+    }
+
+    @objc func chooseAutomaticViewer() { customViewer = nil }
+
+    @objc func chooseListedViewer(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        setViewer(path)
+    }
+
+    @objc func revealViewer(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    @objc func chooseViewerFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose vncviewer"
+        panel.message = "Choose the vncviewer program, or a TigerVNC app."
+        panel.prompt = "Use This Viewer"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.treatsFilePackagesAsDirectories = false
+        panel.showsHiddenFiles = true
+        if let current = findViewer() {
+            panel.directoryURL = URL(fileURLWithPath: current).deletingLastPathComponent()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        // An app was picked: use the program inside it.
+        let path = url.pathExtension == "app" ? (Bundle(url: url)?.executablePath ?? url.path) : url.path
+        setViewer(path)
+    }
+
+    func setViewer(_ path: String) {
+        guard FileManager.default.isExecutableFile(atPath: path) else {
+            showError("That file can’t be run.", info: abbreviate(path)); return
+        }
+        guard let version = viewerVersion(path) else {
+            showError("That doesn’t look like TigerVNC’s vncviewer.",
+                      info: "\(abbreviate(path)) didn’t identify itself as TigerVNC when asked for its version.")
+            return
+        }
+        if combineInDock && !canCombine(path) {
+            let a = NSAlert()
+            a.messageText = "Use \(version) from this app?"
+            a.informativeText = "A viewer inside an app can’t be run hidden, so sessions started with it get their own Dock icons, like before. Choose a plain vncviewer program (such as Homebrew’s) to keep one Dock icon for all sessions."
+            a.addButton(withTitle: "Use Anyway")
+            a.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+        }
+        customViewer = path
+    }
 
     @objc func toggleCombine() {
         combineInDock.toggle()

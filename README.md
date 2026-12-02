@@ -15,4 +15,4 @@ VNCLauncher/build.sh            # builds VNCLauncher/build/VNC Launcher.app
 VNCLauncher/build.sh --install  # also copies it to ~/Applications and starts it
 ```
 
-Requires the Xcode command-line tools and `vncviewer` (`brew install tiger-vnc`). Set `VNC_LAUNCHER_VIEWER` to use a different viewer binary.
+Requires the Xcode command-line tools and `vncviewer` (`brew install tiger-vnc`). The viewer is picked automatically (Homebrew first, then a TigerVNC app in Applications); choose another under **Viewer** in the menu-bar or Dock menu. `VNC_LAUNCHER_VIEWER` overrides both.
