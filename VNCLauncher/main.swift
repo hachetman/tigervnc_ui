@@ -42,14 +42,26 @@ func findViewer() -> String? {
 let supportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     .appendingPathComponent("VNC Launcher", isDirectory: true)
 
-func hiddenViewer(for viewer: String) -> String? {
+/// Bundle-safe id for a session name: readable part plus a hash so different names never collide.
+func sessionID(_ name: String) -> String {
+    var h: UInt32 = 2166136261
+    for b in name.utf8 { h = (h ^ UInt32(b)) &* 16777619 }
+    let readable = String(name.lowercased().map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" }.prefix(40))
+    return "\(readable)-\(String(h, radix: 16))"
+}
+
+/// Each session gets its own helper bundle (own bundle id), so Launch Services can bring
+/// exactly that session's window to the front — even when VNC Launcher isn't the active app.
+func hiddenViewer(for viewer: String, session: String) -> String? {
     // A viewer inside a TigerVNC .app loads frameworks relative to that bundle; leave it alone.
     guard !viewer.contains(".app/") else { return nil }
     let fm = FileManager.default
     let src = URL(fileURLWithPath: viewer).resolvingSymlinksInPath()
-    let app = supportDir.appendingPathComponent("VNC Session.app")
+    let id = sessionID(session)
+    let sessionsDir = supportDir.appendingPathComponent("Sessions", isDirectory: true)
+    let app = sessionsDir.appendingPathComponent("\(id).app")
     let exe = app.appendingPathComponent("Contents/MacOS/vncviewer")
-    let stamp = supportDir.appendingPathComponent("viewer-source.txt")
+    let stamp = sessionsDir.appendingPathComponent("\(id).stamp")
     let attrs = try? fm.attributesOfItem(atPath: src.path)
     let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
     let want = "\(src.path)|\(attrs?[.size] ?? 0)|\(mtime)"
@@ -62,8 +74,8 @@ func hiddenViewer(for viewer: String) -> String? {
         try fm.createDirectory(at: exe.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fm.copyItem(at: src, to: exe)
         let plist: [String: Any] = [
-            "CFBundleIdentifier": "local.vnclauncher.session",
-            "CFBundleName": "VNC Session",
+            "CFBundleIdentifier": "local.vnclauncher.session.\(id)",
+            "CFBundleName": "VNC – \(session)",
             "CFBundleExecutable": "vncviewer",
             "CFBundlePackageType": "APPL",
             "LSUIElement": true,
@@ -323,14 +335,24 @@ final class Session {
     var app: NSRunningApplication? { NSRunningApplication(processIdentifier: process.processIdentifier) }
 
     func bringToFront() {
-        guard let app else { return }
+        guard let app, process.isRunning else { return }
+        app.unhide()
+        // Hidden per-session helper: ask Launch Services to activate it. Unlike
+        // NSRunningApplication.activate, this also works when VNC Launcher isn't the
+        // active app (e.g. when picked from the Dock menu).
+        if let url = app.bundleURL, url.path.hasPrefix(supportDir.path) {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            cfg.createsNewApplicationInstance = false
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+            return
+        }
         if #available(macOS 14, *) {
             NSApp.yieldActivation(to: app)
             app.activate(from: .current, options: [.activateAllWindows])
         } else {
             app.activate(options: [.activateAllWindows])
         }
-        app.unhide()
     }
 }
 
@@ -512,6 +534,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         try? FileManager.default.createDirectory(at: bookmarksDir, withIntermediateDirectories: true)
+        removeOldSharedHelper()
         NSApp.mainMenu = makeMainMenu()
         NSApp.applicationIconImage = makeAppIcon()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -522,6 +545,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         statusItem.menu = menu
         applyDockMode()
+    }
+
+    /// Versions before per-session helpers used one shared “VNC Session.app”; drop it once unused.
+    func removeOldSharedHelper() {
+        guard NSRunningApplication.runningApplications(withBundleIdentifier: "local.vnclauncher.session").isEmpty
+        else { return }
+        try? FileManager.default.removeItem(at: supportDir.appendingPathComponent("VNC Session.app"))
+        try? FileManager.default.removeItem(at: supportDir.appendingPathComponent("viewer-source.txt"))
     }
 
     func applyDockMode() {
@@ -799,7 +830,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         let p = Process()
         // With “Combine Sessions in Dock”, run the hidden copy so the session gets no Dock icon.
-        let exe = combineInDock ? (hiddenViewer(for: viewer) ?? viewer) : viewer
+        let exe = combineInDock ? (hiddenViewer(for: viewer, session: name) ?? viewer) : viewer
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
